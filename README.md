@@ -1,84 +1,119 @@
 # Warp Agent Kernel Makeout
-Reproducible notes and workflow for building and testing a custom kernel boot image for Motorola XT2131-1 (`denver`) while keeping a safe rollback path to stock firmware.
+Build and packaging workflow for Motorola XT2131-1 (`denver`) kernel development, with a repeatable path from kernel compile to custom `boot.img` generation and validation.
 
-## Scope
-- Device target: Motorola XT2131-1 (`denver`, A/B slots)
-- Baseline ROM target: stock Android 12 firmware line (`S2RE32.29-16-1-5-18`)
-- Kernel baseline: `5.4.210-moto`
-- Primary goal: produce a bootable custom `boot.img` candidate and validate safely before persistent flashing
+## Goal
+- Build a kernel `Image` for `denver`
+- Repack a boot image with stock ramdisk/header metadata
+- Verify kernel identity before any persistent flash
 
-## Safety first
-- Bootloader unlock and kernel flashing can wipe data or brick a device.
-- Always keep a known stock firmware package and a tested rollback process.
-- Prefer non-destructive testing first:
-  - `fastboot boot <image>` before any `fastboot flash`.
+## Safety
+- Kernel flashing can soft-brick devices and may wipe data.
+- Keep a stock firmware restore path ready at all times.
+- Use `fastboot boot <image>` (non-persistent) before `fastboot flash`.
 
-## Known-good build inputs
-- Source tree:
-  - `kernel-msm-denver-s2res32.29-16-1-15-1-2`
-- Toolchain:
-  - `clang-r383902b1` (clang 11.0.2)
-- Output image:
-  - `arch/arm64/boot/Image`
-
-## Build workflow (reference)
-```bash
-TOOL=/path/to/clang-r383902b1
-SRC=/path/to/kernel-msm-denver-s2res32.29-16-1-15-1-2
-OUT=/path/to/out-denver-s2res32-clean
-
-cd "$SRC"
-PATH="$TOOL/bin:$PATH" make O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-  CC=clang CC_COMPAT=arm-linux-gnueabi-gcc \
-  CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-  vendor/holi-qgki_defconfig
-
-PATH="$TOOL/bin:$PATH" make O="$OUT" -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-  CC=clang CC_COMPAT=arm-linux-gnueabi-gcc \
-  CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-  Image
+## Project layout
+```text
+.
+├── Makefile
+├── artifacts/              # generated boot images
+├── build/
+│   └── stock/              # stock boot.img input
+├── configs/
+│   ├── denver.env.mk.example
+│   └── README.md
+├── logs/
+├── out/                    # generated kernel build output
+├── scripts/
+│   ├── build.sh
+│   ├── pack_boot.sh
+│   └── README.md
+└── src/                    # kernel source checkout location
 ```
 
-## Pack custom boot image from stock ramdisk/header
-```bash
-BUILT_IMG=/path/to/out-denver-s2res32-clean/arch/arm64/boot/Image
-STOCK_BOOT=/path/to/stock-firmware-extracted/boot.img
-OUT_BOOT=custom-candidate-boot.img
-TMP="$(mktemp -d)"
+## Prerequisites
+- `make`
+- `clang` toolchain (example: `clang-r383902b1`)
+- `unpack_bootimg`
+- `mkbootimg`
+- Optional runtime validation tools: `adb`, `fastboot`
 
-unpack_bootimg --boot_img "$STOCK_BOOT" --out "$TMP"
-mkbootimg \
-  --kernel "$BUILT_IMG" \
-  --ramdisk "$TMP/ramdisk" \
-  --header_version 3 \
-  --os_version 11.0.0 \
-  --os_patch_level 2023-06 \
-  --cmdline "" \
-  --output "$OUT_BOOT"
+## Configuration
+Use a local override file so paths and toolchain settings stay out of commits.
+
+1. Copy `configs/denver.env.mk.example` to `configs/denver.env.mk`
+2. Set at minimum:
+   - `KERNEL_SRC`
+   - `OUT_DIR`
+   - `TOOLCHAIN_BIN`
+   - `DEFCONFIG`
+
+The wrapper scripts auto-load `configs/denver.env.mk` if present.
+
+## Build workflow (recommended wrappers)
+### 1) Configure + build kernel image
+```bash
+scripts/build.sh
 ```
 
-## Verify embedded kernel identity
+This runs:
+- `make init-dirs`
+- `make check-env`
+- `make configure`
+- `make build-image`
+
+### 2) Pack boot image + verify
+Place a stock boot image at `build/stock/boot.img` (or override `STOCK_BOOT_IMG`), then run:
+
 ```bash
-TMP2="$(mktemp -d)"
-unpack_bootimg --boot_img custom-candidate-boot.img --out "$TMP2"
-sha256sum "$TMP2/kernel" /path/to/out-denver-s2res32-clean/arch/arm64/boot/Image
-strings -a "$TMP2/kernel" | grep -m1 "Linux version"
+scripts/pack_boot.sh
 ```
 
-## Test flow
-1. Reboot to bootloader and verify fastboot visibility.
-2. Non-destructive boot:
-   - `fastboot boot custom-candidate-boot.img`
-3. After Android boots, confirm runtime kernel:
-   - `adb shell uname -r`
-   - `adb shell cat /proc/version`
-4. Only then consider persistent flash:
-   - `fastboot flash boot_a custom-candidate-boot.img`
-   - `fastboot flash boot_b custom-candidate-boot.img`
+This runs:
+- `make init-dirs`
+- `make check-env`
+- `make pack-boot`
+- `make verify`
 
-## Recovery / rollback
-- If boot fails or loops, restore stock boot chain (`boot`, `vendor_boot`, `dtbo`) on both slots.
-- For full reset, use complete stock firmware restore flow (includes userdata wipe).
+Output boot image default:
+- `artifacts/custom-candidate-boot.img`
 
-## Current repo status
-This repository currently tracks the project README/workflow documentation. Build artifacts and flashing scripts are maintained locally in the working environment.
+## Direct Makefile usage
+```bash
+make help
+make init-dirs
+make check-env
+make configure
+make build-image
+make pack-boot
+make verify
+```
+
+## Common overrides
+### Use a custom config file
+```bash
+scripts/build.sh --config /path/to/denver.env.mk
+scripts/pack_boot.sh --config /path/to/denver.env.mk
+```
+
+### Run without config file
+```bash
+scripts/build.sh --no-config KERNEL_SRC=/path/to/src TOOLCHAIN_BIN=/path/to/clang/bin
+scripts/pack_boot.sh --no-config STOCK_BOOT_IMG=/path/to/boot.img
+```
+
+### Add a local kernel version suffix
+```bash
+scripts/build.sh LOCALVERSION=-ozdiag1
+```
+
+## Verification checklist
+After packaging:
+- Confirm `make verify` outputs hash + `Linux version` string from the built kernel.
+- Optionally inspect runtime after non-persistent boot:
+  - `fastboot boot artifacts/custom-candidate-boot.img`
+  - `adb shell uname -r`
+  - `adb shell cat /proc/version`
+
+## Notes
+- This repository provides workflow/scaffolding and scripts.
+- Device-specific flashing/recovery operations should be executed cautiously and only after validation.
